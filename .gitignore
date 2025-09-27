@@ -1,7 +1,28 @@
+# Виртуальное окружение
+.venv/
+venv/
+
+# Конфиги окружения
 .env
-/data/
+.env.*
+
+# Python кеши
 __pycache__/
 *.pyc
-*.db
-*.sqlite
-.venv/
+*.pyo
+*.pyd
+*.sqlite3
+
+# PyCharm
+.idea/
+*.iml
+
+# Логи
+*.log
+
+# Docker
+*.pid
+
+# OS
+.DS_Store
+Thumbs.db
