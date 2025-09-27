@@ -2,16 +2,15 @@
 from __future__ import annotations
 import time
 from typing import Literal, TypedDict, Optional
+
 from app.config import SETTINGS
 
-# Gemini
+# --- Providers
 import google.generativeai as genai
-
-# Groq (опционально)
 try:
-    from groq import Groq  # type: ignore
-except Exception:  # библиотека может быть не установлена
-    Groq = None  # noqa: N816
+    from groq import Groq  # pip install groq
+except Exception:
+    Groq = None  # type: ignore
 
 
 class AIResponse(TypedDict):
@@ -26,29 +25,34 @@ def _apply_style_lang(prompt: str, *, lang: str, style: str) -> str:
     return f"{lang_prompt}; {style_prompt}. Вопрос: {prompt}".strip()
 
 
-def _gemini_generate(prompt: str) -> str:
-    genai.configure(api_key=SETTINGS.google_api_key)
-    model = genai.GenerativeModel(SETTINGS.text_model_gemini)
-    resp = model.generate_content(prompt)
-    return (resp.text or "").strip()
+# ---------------- TEXT: Groq by default ---------------- #
 
-
-def _groq_generate(prompt: str) -> str:
+def _groq_client() -> Groq:
     if not Groq:
-        raise RuntimeError("Groq client not available")
-    client = Groq(api_key=SETTINGS.groq_api_key)
-    model = SETTINGS.text_model_groq
+        raise RuntimeError("Groq SDK not installed")
+    if not SETTINGS.groq_api_key:
+        raise RuntimeError("GROQ_API_KEY не задан")
+    return Groq(api_key=SETTINGS.groq_api_key)
+
+def _groq_text(prompt: str) -> str:
+    client = _groq_client()
+    model = SETTINGS.text_model_groq or "llama-3.1-70b-versatile"
     chat = client.chat.completions.create(
         model=model,
-        messages=[
-            {"role": "system", "content": "You are a helpful AI assistant."},
-            {"role": "user", "content": prompt},
-        ],
+        messages=[{"role": "user", "content": prompt}],
         temperature=0.3,
         max_tokens=1200,
-        stream=False,
     )
     return (chat.choices[0].message.content or "").strip()
+
+
+# ---------------- TEXT/IMAGE: Gemini (for vision, optional for text) ---------------- #
+
+def _gemini_model(name: str):
+    if not SETTINGS.google_api_key:
+        raise RuntimeError("GOOGLE_API_KEY не задан")
+    genai.configure(api_key=SETTINGS.google_api_key)
+    return genai.GenerativeModel(name)
 
 
 def generate_text(
@@ -58,50 +62,36 @@ def generate_text(
     style: Literal["concise", "detailed"] = "concise",
 ) -> AIResponse:
     """
-    Унифицированный вызов текста. По умолчанию Gemini, опционально Groq.
+    Текст по умолчанию идёт в Groq (быстро, без геоблоков).
+    Если PROVIDER=gemini — используем Gemini для текста.
     """
-    full_prompt = _apply_style_lang(prompt, lang=lang, style=style)
+    full = _apply_style_lang(prompt, lang=lang, style=style)
     t0 = time.perf_counter()
-
-    provider = SETTINGS.provider  # "gemini" | "groq"
+    provider = SETTINGS.provider
     text = ""
     model_used = ""
 
     try:
-        if provider == "groq":
-            # Текст — Groq, но если что-то пошло не так — фоллбек на Gemini
-            try:
-                text = _groq_generate(full_prompt)
-                model_used = SETTINGS.text_model_groq
-            except Exception:
-                text = _gemini_generate(full_prompt)
-                provider = "gemini(fallback)"
-                model_used = SETTINGS.text_model_gemini
+        if provider == "gemini":
+            model_used = SETTINGS.text_model_gemini or "gemini-1.5-flash"
+            m = _gemini_model(model_used)
+            resp = m.generate_content(full)
+            text = (resp.text or "").strip()
+            provider_used = "gemini"
         else:
-            text = _gemini_generate(full_prompt)
-            model_used = SETTINGS.text_model_gemini
-
+            model_used = SETTINGS.text_model_groq or "llama-3.1-70b-versatile"
+            text = _groq_text(full)
+            provider_used = "groq"
     except Exception as e:
-        text = f"Не удалось получить ответ от провайдера ИИ: {e}"
+        text = f"Не удалось получить текстовый ответ: {e}"
+        provider_used = provider
 
     dt_ms = int((time.perf_counter() - t0) * 1000)
+    summary = (text.splitlines()[0] if text else "")[:180]
+    return {"text": text, "summary": summary, "meta": {
+        "provider": provider_used, "model": model_used, "inference_ms": dt_ms
+    }}
 
-    # Простая «summary»: первые 1–2 строки
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    summary = (lines[0] if lines else "")[:180]
-
-    return {
-        "text": text,
-        "summary": summary,
-        "meta": {
-            "provider": provider,
-            "model": model_used,
-            "inference_ms": dt_ms,
-        },
-    }
-# ==== IMAGE ANSWER VIA GEMINI ====
-
-from typing import Optional, Tuple, List
 
 def answer_about_image(
     image_bytes: bytes,
@@ -111,44 +101,32 @@ def answer_about_image(
     style: Literal["concise", "detailed"] = "concise",
 ) -> AIResponse:
     """
-    Отвечает по фото (и опциональному вопросу) через Gemini 1.5 Flash.
-    Даже если PROVIDER=groq, для vision всё равно используем Gemini.
+    Фото/мультимодал ВСЕГДА через Gemini 1.5 Flash — он качественнее.
+    На Fly.io регион ЕС/US, поэтому геоблоков не будет.
     """
     prompt_base = "Опиши содержимое изображения"
     if question:
         prompt_base += f"; затем ответь на вопрос: {question}"
-
-    full_prompt = _apply_style_lang(prompt_base, lang=lang, style=style)
-
-    genai.configure(api_key=SETTINGS.google_api_key)
-    model_name = SETTINGS.vision_model_gemini
-    model = genai.GenerativeModel(model_name)
+    full = _apply_style_lang(prompt_base, lang=lang, style=style)
 
     t0 = time.perf_counter()
+    model_used = SETTINGS.vision_model_gemini or "gemini-1.5-flash"
     try:
-        # Gemini принимает parts: [text, image]
-        resp = model.generate_content(
-            [
-                full_prompt,
-                {"mime_type": "image/jpeg", "data": image_bytes},  # JPEG подойдёт для большинства
-            ]
-        )
+        m = _gemini_model(model_used)
+        resp = m.generate_content([full, {"mime_type": "image/jpeg", "data": image_bytes}])
         text = (resp.text or "").strip()
-        except Exception as e:
+        provider_used = "gemini"
+    except Exception as e:
         msg = str(e)
         if "User location is not supported" in msg:
-            text = ("⚠️ Gemini Vision недоступен для текущего региона исходящего IP. "
-                    "Запустим бота на VPS в поддерживаемом регионе и включим фото.")
+            text = ("⚠️ Gemini Vision недоступен из текущего региона исходящего IP. "
+                    "Запусти бота на Fly.io/в ЕС/US и повтори.")
         else:
             text = f"Не удалось обработать изображение: {e}"
+        provider_used = "gemini(error)"
 
-
-dt_ms = int((time.perf_counter() - t0) * 1000)
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    summary = (lines[0] if lines else "")[:180]
-
-    return {
-        "text": text,
-        "summary": summary,
-        "meta": {"provider": "gemini", "model": model_name, "inference_ms": dt_ms},
-    }
+    dt_ms = int((time.perf_counter() - t0) * 1000)
+    summary = (text.splitlines()[0] if text else "")[:180]
+    return {"text": text, "summary": summary, "meta": {
+        "provider": provider_used, "model": model_used, "inference_ms": dt_ms
+    }}
