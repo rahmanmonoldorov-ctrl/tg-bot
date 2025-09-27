@@ -14,3 +14,17 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/help — список команд\n"
         "Просто пришли текст или фото — позже научу это обрабатывать."
     )
+async def help_command(update, context):
+    await update.message.reply_text(
+        "/start — приветствие\n"
+        "/help — список команд\n"
+        "/last [N] — последние сохранённые сообщения\n"
+        "Просто пришли текст или фото (с подписью или без) — отвечу с помощью ИИ."
+    )
+async def help_command(update, context):
+    await update.message.reply_text(
+        "/start — приветствие\n"
+        "/help — список команд\n"
+        "/last [N] — последние сохранённые сообщения\n"
+        "Текстовые запросы — работают (Groq). Фото временно недоступно по региону; включим после деплоя на VPS."
+    )
