@@ -1,26 +1,13 @@
-# Git
 .git
 .gitignore
-
-# IDE
 .idea
-
-# Виртуальные окружения
 .venv
 venv
-
-# Python кеши
 __pycache__
 *.pyc
 *.pyo
 *.pyd
-
-# Конфиги окружения (ключи не должны попасть в образ)
 .env
-
-# Логи
 *.log
-
-# OS
 .DS_Store
 Thumbs.db
