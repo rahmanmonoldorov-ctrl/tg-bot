@@ -1,132 +1,177 @@
-# app/ai.py
 from __future__ import annotations
-import time
-from typing import Literal, TypedDict, Optional
+import os, time, base64
+from typing import TypedDict, Literal, Optional
+from io import BytesIO
+from PIL import Image
+import httpx
+
+from transformers import (
+    BlipProcessor,
+    BlipForConditionalGeneration,
+    BlipForQuestionAnswering,
+)
 
 from app.config import SETTINGS
-
-# --- Providers
-import google.generativeai as genai
-try:
-    from groq import Groq  # pip install groq
-except Exception:
-    Groq = None  # type: ignore
-
 
 class AIResponse(TypedDict):
     text: str
     summary: str
     meta: dict
 
+def _apply_style_lang(text: str, *, lang: str, style: str) -> str:
+    lang_p = "ответь на русском" if lang == "ru" else "answer in English"
+    style_p = "будь краток" if style == "concise" else "дай развёрнутый, структурированный ответ"
+    return f"{lang_p}; {style_p}. Вопрос/контекст:\n{text}".strip()
 
-def _apply_style_lang(prompt: str, *, lang: str, style: str) -> str:
-    lang_prompt = "ответь на русском" if lang == "ru" else "answer in English"
-    style_prompt = "будь краток" if style == "concise" else "дай развёрнутый, структурированный ответ"
-    return f"{lang_prompt}; {style_prompt}. Вопрос: {prompt}".strip()
+def _headers_yc():
+    return {
+        "Authorization": f"Bearer {SETTINGS.yc_iam_token}",
+        "x-folder-id": SETTINGS.yc_folder_id,
+        "Content-Type": "application/json",
+    }
 
+# ---------- Yandex GPT (text) ----------
+YC_GPT_URL = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
 
-# ---------------- TEXT: Groq by default ---------------- #
-
-def _groq_client() -> Groq:
-    if not Groq:
-        raise RuntimeError("Groq SDK not installed")
-    if not SETTINGS.groq_api_key:
-        raise RuntimeError("GROQ_API_KEY не задан")
-    return Groq(api_key=SETTINGS.groq_api_key)
-
-def _groq_text(prompt: str) -> str:
-    client = _groq_client()
-    model = SETTINGS.text_model_groq or "llama-3.1-70b-versatile"
-    chat = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-        max_tokens=1200,
-    )
-    return (chat.choices[0].message.content or "").strip()
-
-
-# ---------------- TEXT/IMAGE: Gemini (for vision, optional for text) ---------------- #
-
-def _gemini_model(name: str):
-    if not SETTINGS.google_api_key:
-        raise RuntimeError("GOOGLE_API_KEY не задан")
-    genai.configure(api_key=SETTINGS.google_api_key)
-    return genai.GenerativeModel(name)
-
+def _yandex_gpt_complete(prompt: str, *, temperature: float = 0.3, max_tokens: int = 1200) -> str:
+    if not SETTINGS.yc_iam_token or not SETTINGS.yc_folder_id:
+        raise RuntimeError("Не заданы YC_IAM_TOKEN / YC_FOLDER_ID")
+    payload = {
+        "modelUri": f"gpt://{SETTINGS.yc_folder_id}/{SETTINGS.yc_gpt_model}",
+        "completionOptions": {"stream": False, "temperature": temperature, "maxTokens": max_tokens},
+        "messages": [
+            {"role": "system", "text": "Ты полезный AI-ассистент."},
+            {"role": "user", "text": prompt}
+        ]
+    }
+    with httpx.Client(timeout=120) as client:
+        r = client.post(YC_GPT_URL, headers=_headers_yc(), json=payload)
+        r.raise_for_status()
+        data = r.json()
+        return (data["result"]["alternatives"][0]["message"]["text"] or "").strip()
 
 def generate_text(
     prompt: str,
     *,
-    lang: Literal["ru", "en"] = "ru",
-    style: Literal["concise", "detailed"] = "concise",
+    lang: Literal["ru","en"]="ru",
+    style: Literal["concise","detailed"]="concise",
 ) -> AIResponse:
-    """
-    Текст по умолчанию идёт в Groq (быстро, без геоблоков).
-    Если PROVIDER=gemini — используем Gemini для текста.
-    """
     full = _apply_style_lang(prompt, lang=lang, style=style)
     t0 = time.perf_counter()
-    provider = SETTINGS.provider
-    text = ""
-    model_used = ""
-
+    model_used = SETTINGS.yc_gpt_model
     try:
-        if provider == "gemini":
-            model_used = SETTINGS.text_model_gemini or "gemini-1.5-flash"
-            m = _gemini_model(model_used)
-            resp = m.generate_content(full)
-            text = (resp.text or "").strip()
-            provider_used = "gemini"
-        else:
-            model_used = SETTINGS.text_model_groq or "llama-3.1-70b-versatile"
-            text = _groq_text(full)
-            provider_used = "groq"
+        text = _yandex_gpt_complete(full)
+        provider_used = "yandex-gpt"
     except Exception as e:
-        text = f"Не удалось получить текстовый ответ: {e}"
-        provider_used = provider
+        text = f"Не удалось получить ответ от Яндекс GPT: {e}"
+        provider_used = "yandex-gpt(error)"
+    ms = int((time.perf_counter()-t0)*1000)
+    return {"text": text, "summary": (text.splitlines()[0] if text else "")[:180],
+            "meta": {"provider": provider_used, "model": model_used, "inference_ms": ms}}
 
-    dt_ms = int((time.perf_counter() - t0) * 1000)
-    summary = (text.splitlines()[0] if text else "")[:180]
-    return {"text": text, "summary": summary, "meta": {
-        "provider": provider_used, "model": model_used, "inference_ms": dt_ms
-    }}
+# ---------- Yandex Vision OCR ----------
+YC_VISION_URL = "https://vision.api.cloud.yandex.net/vision/v1/batchAnalyze"
 
+def _yandex_ocr(image_bytes: bytes) -> str:
+    if not SETTINGS.yc_iam_token or not SETTINGS.yc_folder_id:
+        return ""
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    payload = {
+        "folderId": SETTINGS.yc_folder_id,
+        "analyze_specs": [{
+            "content": b64,
+            "features": [{"type": "TEXT_DETECTION", "text_detection_config": {"language_codes": ["*"]}}]
+        }]
+    }
+    with httpx.Client(timeout=180) as client:
+        r = client.post(YC_VISION_URL, headers=_headers_yc(), json=payload)
+        r.raise_for_status()
+        data = r.json()
+    try:
+        blocks = data["results"][0]["results"][0]["textDetection"]["pages"][0]["blocks"]
+        parts = []
+        for b in blocks:
+            for l in b.get("lines", []):
+                parts.append("".join(w["text"] for w in l.get("words", [])))
+        return "\n".join(parts).strip()
+    except Exception:
+        return ""
+
+# ---------- BLIP (caption + VQA, локально) ----------
+_blip_cap_proc = _blip_cap_model = None
+_blip_vqa_proc = _blip_vqa_model = None
+
+def _get_blip_captioning():
+    global _blip_cap_proc, _blip_cap_model
+    if _blip_cap_proc is None:
+        _blip_cap_proc = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+        _blip_cap_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
+        _blip_cap_model.eval()
+    return _blip_cap_proc, _blip_cap_model
+
+def _get_blip_vqa():
+    global _blip_vqa_proc, _blip_vqa_model
+    if _blip_vqa_proc is None:
+        _blip_vqa_proc = BlipProcessor.from_pretrained("Salesforce/blip-vqa-base")
+        _blip_vqa_model = BlipForQuestionAnswering.from_pretrained("Salesforce/blip-vqa-base")
+        _blip_vqa_model.eval()
+    return _blip_vqa_proc, _blip_vqa_model
+
+def _blip_caption(image: Image.Image) -> str:
+    proc, model = _get_blip_captioning()
+    inputs = proc(images=image, return_tensors="pt")
+    out = model.generate(**inputs, max_new_tokens=64)
+    return proc.decode(out[0], skip_special_tokens=True).strip()
+
+def _blip_vqa(image: Image.Image, question: str) -> str:
+    proc, model = _get_blip_vqa()
+    inputs = proc(images=image, text=question, return_tensors="pt")
+    out = model.generate(**inputs, max_new_tokens=64)
+    return proc.decode(out[0], skip_special_tokens=True).strip()
 
 def answer_about_image(
     image_bytes: bytes,
     question: Optional[str],
     *,
-    lang: Literal["ru", "en"] = "ru",
-    style: Literal["concise", "detailed"] = "concise",
+    lang: Literal["ru","en"]="ru",
+    style: Literal["concise","detailed"]="concise",
 ) -> AIResponse:
     """
-    Фото/мультимодал ВСЕГДА через Gemini 1.5 Flash — он качественнее.
-    На Fly.io регион ЕС/US, поэтому геоблоков не будет.
+    1) OCR текст (Yandex Vision)
+    2) BLIP caption/VQA (понимание картинки)
+    3) Сборка итогового ответа через Яндекс GPT (приводим к нужному языку/стилю)
     """
-    prompt_base = "Опиши содержимое изображения"
-    if question:
-        prompt_base += f"; затем ответь на вопрос: {question}"
-    full = _apply_style_lang(prompt_base, lang=lang, style=style)
-
     t0 = time.perf_counter()
-    model_used = SETTINGS.vision_model_gemini or "gemini-1.5-flash"
+    model_used = f"{SETTINGS.yc_gpt_model}+BLIP+Vision"
+    provider_used = "yandex+blip"
     try:
-        m = _gemini_model(model_used)
-        resp = m.generate_content([full, {"mime_type": "image/jpeg", "data": image_bytes}])
-        text = (resp.text or "").strip()
-        provider_used = "gemini"
-    except Exception as e:
-        msg = str(e)
-        if "User location is not supported" in msg:
-            text = ("⚠️ Gemini Vision недоступен из текущего региона исходящего IP. "
-                    "Запусти бота на Fly.io/в ЕС/US и повтори.")
+        ocr_text = _yandex_ocr(image_bytes)
+        img = Image.open(BytesIO(image_bytes)).convert("RGB")
+        if question and question.strip():
+            blip_text = _blip_vqa(img, question.strip())
         else:
-            text = f"Не удалось обработать изображение: {e}"
-        provider_used = "gemini(error)"
+            blip_text = _blip_caption(img)
 
-    dt_ms = int((time.perf_counter() - t0) * 1000)
-    summary = (text.splitlines()[0] if text else "")[:180]
-    return {"text": text, "summary": summary, "meta": {
-        "provider": provider_used, "model": model_used, "inference_ms": dt_ms
-    }}
+        parts = []
+        if ocr_text:
+            parts.append(f"Распознанный текст с изображения:\n{ocr_text}")
+        if blip_text:
+            parts.append(f"Описание/ответ по визуальному содержимому:\n{blip_text}")
+        if question:
+            parts.append(f"Вопрос пользователя: {question}")
+        combined = "\n\n".join(parts) if parts else "Изображение не удалось проанализировать."
+
+        prompt = _apply_style_lang(combined, lang=lang, style=style)
+        try:
+            final = _yandex_gpt_complete(prompt, temperature=0.2, max_tokens=800)
+        except Exception:
+            final = combined
+
+        text = final
+    except Exception as e:
+        text = f"Не удалось обработать изображение: {e}"
+        provider_used = "yandex+blip(error)"
+
+    ms = int((time.perf_counter()-t0)*1000)
+    return {"text": text, "summary": (text.splitlines()[0] if text else "")[:180],
+            "meta": {"provider": provider_used, "model": model_used, "inference_ms": ms}}
