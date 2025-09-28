@@ -1,0 +1,14 @@
+version: "3.8"
+
+services:
+  bot:
+    build: .
+    container_name: tg-bot
+    env_file: .env
+    volumes:
+      - ./data:/data
+      - ./secrets:/app/secrets:ro
+      - ./hf-cache:/root/.cache/huggingface
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Moscow
