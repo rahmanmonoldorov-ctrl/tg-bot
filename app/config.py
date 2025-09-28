@@ -30,6 +30,21 @@ class Settings:
     admin_ids: list[int] = field(
         default_factory=lambda: _split_ints(os.getenv("ADMIN_IDS", ""))
     )
+    # app/config.py — ДОБАВИТЬ внутри Settings
+    provider: str = os.getenv("PROVIDER", "yandex").lower()
+
+    # Yandex Cloud
+    yc_folder_id: str = os.getenv("YC_FOLDER_ID", "")
+    yc_iam_token: str = os.getenv("YC_IAM_TOKEN", "")
+    yc_gpt_model: str = os.getenv("YC_GPT_MODEL", "yandexgpt-lite")
+
+    # Defaults
+    default_lang: str = os.getenv("DEFAULT_LANG", "ru")
+    default_style: str = os.getenv("DEFAULT_STYLE", "concise")
+    rate_limit_seconds: int = int(os.getenv("RATE_LIMIT_SECONDS", "1"))
+
+    # DB
+    db_path: str = os.getenv("DB_PATH", "./bot.db")
 
 
 SETTINGS = Settings()
