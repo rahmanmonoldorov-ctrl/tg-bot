@@ -1,216 +1,132 @@
 # app/ai.py
-from __future__ import annotations
-
-import base64
 import os
-import time
-import logging
-from dataclasses import dataclass
-from typing import Dict, Any, Optional
+import base64
+from typing import Optional
+import aiohttp
+from app.config import SETTINGS
 
-import requests
+def _style_system_text(style: str, lang: str) -> str:
+    return (
+        f"Дай развёрнутый, структурированный ответ. Язык: {lang}."
+        if (style or "").lower() == "detailed"
+        else f"Отвечай кратко и по делу. Язык: {lang}."
+    )
 
-logger = logging.getLogger(__name__)
+async def generate_text(*, text: str, lang: str = "ru", style: str = "detailed") -> str:
+    prompt = (text or "").strip()
+    if not prompt:
+        return "Пустой запрос."
 
-# --- Настройки из .env ---
-YC_FOLDER_ID = os.getenv("YC_FOLDER_ID", "")
-YC_IAM_TOKEN = os.getenv("YC_IAM_TOKEN", "")
-YC_GPT_MODEL = os.getenv("YC_GPT_MODEL", "yandexgpt-lite")  # yandexgpt | yandexgpt-pro | yandexgpt-lite
-
-# Хранилище ленивых пайплайнов BLIP (чтобы не грузить модели каждый раз)
-_HF_CACHE = os.path.abspath(os.getenv("HF_HOME", "./hf-cache"))
-os.makedirs(_HF_CACHE, exist_ok=True)
-os.environ.setdefault("HF_HOME", _HF_CACHE)
-os.environ.setdefault("TRANSFORMERS_CACHE", _HF_CACHE)
-
-
-@dataclass
-class AIResult:
-    text: str
-    summary: Optional[str]
-    sources: list
-    meta: Dict[str, Any]
-
-
-def _apply_style_lang(prompt: str, lang: str, style: str) -> str:
-    # Минималистичный системный промпт для стиля/языка
-    style_hint = "Кратко и по делу." if style == "concise" else "Объясняй подробно."
-    lang_hint = "Отвечай на русском." if lang == "ru" else "Answer in English."
-    return f"{lang_hint} {style_hint}\n\nВопрос:\n{prompt.strip()}"
-
-
-# ---------------------------
-# YandexGPT (текст)
-# ---------------------------
-def _yandex_chat(prompt: str, lang: str, style: str) -> str:
-    """
-    Вызов YandexGPT через Foundation Models API.
-    Если вдруг вернётся структура, отличная от ожидаемой — логируем ответ.
-    """
-    if not (YC_FOLDER_ID and YC_IAM_TOKEN):
-        raise RuntimeError("Yandex Cloud creds are not set (YC_FOLDER_ID / YC_IAM_TOKEN).")
+    if not (SETTINGS.yc_folder_id and SETTINGS.yc_iam_token):
+        # заглушка
+        return ("[DETAILED] " if style.lower()=="detailed" else "[CONCISE] ") + prompt
 
     url = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
-    sys_prompt = _apply_style_lang("", lang, style)
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {SETTINGS.yc_iam_token}",
+        "x-folder-id": SETTINGS.yc_folder_id,
+    }
     payload = {
-        "modelUri": f"gpt://{YC_FOLDER_ID}/{YC_GPT_MODEL}",
-        "completionOptions": {"stream": False, "temperature": 0.2, "maxTokens": 1200},
+        "modelUri": f"gpt://{SETTINGS.yc_folder_id}/{SETTINGS.yc_gpt_model}",
+        "completionOptions": {"stream": False, "temperature": 0.3, "maxTokens": 900},
         "messages": [
-            {"role": "system", "text": sys_prompt},
+            {"role": "system", "text": _style_system_text(style, lang)},
             {"role": "user", "text": prompt},
         ],
     }
-    headers = {
-        "Authorization": f"Bearer {YC_IAM_TOKEN}",
-        "Content-Type": "application/json",
-        "x-folder-id": YC_FOLDER_ID,
-    }
-
-    t0 = time.time()
-    r = requests.post(url, json=payload, headers=headers, timeout=60)
-    dt = int((time.time() - t0) * 1000)
-
-    if r.status_code != 200:
-        logger.error("YandexGPT error %s: %s", r.status_code, r.text)
-        raise RuntimeError(f"YandexGPT HTTP {r.status_code}")
-
-    data = r.json()
     try:
-        text = data["result"]["alternatives"][0]["message"]["text"]
-    except Exception:
-        logger.error("Unexpected YandexGPT response: %s", data)
-        raise RuntimeError("Unexpected YandexGPT response")
-
-    return text.strip()
-
-
-# ---------------------------
-# Yandex Vision OCR (текст с картинки)
-# ---------------------------
-def _yandex_ocr_jpeg(image_bytes: bytes) -> str:
-    """
-    OCR через Vision API. Достаём текст, если он есть на изображении.
-    """
-    if not (YC_FOLDER_ID and YC_IAM_TOKEN):
-        return ""
-
-    url = "https://vision.api.cloud.yandex.net/vision/v1/batchAnalyze"
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-    payload = {
-        "folderId": YC_FOLDER_ID,
-        "analyze_specs": [
-            {
-                "features": [{"type": "TEXT_DETECTION", "text_detection_config": {"language_codes": ["*"]}}],
-                "content": b64,
-            }
-        ],
-    }
-    headers = {
-        "Authorization": f"Bearer {YC_IAM_TOKEN}",
-        "Content-Type": "application/json",
-    }
-
-    try:
-        r = requests.post(url, json=payload, headers=headers, timeout=60)
-        if r.status_code != 200:
-            logger.warning("Vision OCR HTTP %s: %s", r.status_code, r.text)
-            return ""
-        data = r.json()
-        # грубый парс результатов
-        pages = data.get("results", [{}])[0].get("results", [{}])[0].get("textDetection", {}).get("pages", [])
-        pieces = []
-        for p in pages:
-            for b in p.get("blocks", []):
-                for l in b.get("lines", []):
-                    pieces.append("".join([w.get("text", "") for w in l.get("words", [])]))
-        text = "\n".join(filter(None, pieces)).strip()
-        return text
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
+            async with s.post(url, headers=headers, json=payload) as r:
+                if r.status != 200:
+                    return f"⚠️ YandexGPT HTTP {r.status}: {await r.text()}"
+                data = await r.json()
+                alts = data.get("result", {}).get("alternatives", [])
+                if not alts:
+                    return "Пустой ответ."
+                return (alts[0].get("message", {}).get("text") or "").strip() or "Пустой ответ."
     except Exception as e:
-        logger.warning("Vision OCR failed: %s", e)
+        return f"⚠️ Ошибка YandexGPT: {e}"
+
+async def yandex_vision_ocr(image_bytes: bytes) -> str:
+    if not (SETTINGS.yc_folder_id and SETTINGS.yc_iam_token):
+        return ""
+    url = "https://vision.api.cloud.yandex.net/vision/v1/batchAnalyze"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {SETTINGS.yc_iam_token}",
+        "x-folder-id": SETTINGS.yc_folder_id,
+    }
+    content_b64 = base64.b64encode(image_bytes).decode("utf-8")
+    payload = {
+        "analyze_specs": [{
+            "content": content_b64,
+            "features": [{
+                "type": "TEXT_DETECTION",
+                "text_detection_config": {"language_codes": ["ru", "en", "*"]}
+            }]
+        }]
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
+            async with s.post(url, headers=headers, json=payload) as r:
+                if r.status != 200:
+                    return ""
+                data = await r.json()
+                # Унифицировано извлекаем строки:
+                txt = []
+                try:
+                    pages = data["results"][0]["results"][0]["textDetection"]["pages"]
+                    for page in pages:
+                        for block in page.get("blocks", []):
+                            for line in block.get("lines", []):
+                                alts = line.get("alternatives", [])
+                                if alts:
+                                    t = (alts[0].get("text") or "").strip()
+                                    if t:
+                                        txt.append(t)
+                except Exception:
+                    pass
+                return "\n".join(txt).strip()
+    except Exception:
         return ""
 
+_USE_BLIP = os.getenv("USE_BLIP", "0") == "1"
+_blip_pipe = None
 
-# ---------------------------
-# BLIP (описание/QA по фото)
-# ---------------------------
-_blip_caption_pipe = None
-_blip_vqa_pipe = None
-
-def _ensure_blip():
-    global _blip_caption_pipe, _blip_vqa_pipe
-    if _blip_caption_pipe is None or _blip_vqa_pipe is None:
+async def _blip_caption(image_bytes: bytes) -> str:
+    if not _USE_BLIP:
+        return ""
+    try:
         from transformers import pipeline
-        # лёгкие base-версии
-        _blip_caption_pipe = pipeline(
-            "image-to-text",
-            model="Salesforce/blip-image-captioning-base",
-            device_map="auto",
-        )
-        _blip_vqa_pipe = pipeline(
-            "document-question-answering",
-            model="Salesforce/blip-vqa-base",
-            device_map="auto",
-        )
+        from PIL import Image
+        import io, asyncio
+        global _blip_pipe
+        if _blip_pipe is None:
+            _blip_pipe = pipeline("image-to-text", model="Salesforce/blip-image-captioning-base")
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        res = await asyncio.to_thread(_blip_pipe, img)
+        if isinstance(res, list) and res and "generated_text" in res[0]:
+            return (res[0]["generated_text"] or "").strip()
+        return ""
+    except Exception:
+        return ""
 
+async def answer_about_image(*, image_bytes: bytes, hint: Optional[str], lang: str, style: str) -> str:
+    if not image_bytes:
+        return "Не удалось получить картинку."
+    ocr = await yandex_vision_ocr(image_bytes)
+    cap = await _blip_caption(image_bytes)  # пустая строка, если BLIP выключен
 
-# ---------------------------
-# Публичный интерфейс
-# ---------------------------
-def generate_text(prompt: str, lang: str, style: str) -> Dict[str, Any]:
-    """
-    Единый интерфейс для текста → YandexGPT
-    """
-    t0 = time.time()
-    text = _yandex_chat(prompt, lang, style)
-    dt = int((time.time() - t0) * 1000)
-    return {
-        "text": text,
-        "summary": None,
-        "sources": [],
-        "meta": {"provider": "yandex", "model": YC_GPT_MODEL, "inference_ms": dt},
-    }
+    parts = []
+    if hint:
+        parts.append(f"Подпись пользователя: {hint}")
+    if cap:
+        parts.append(f"Автоподпись: {cap}")
+    if ocr:
+        parts.append("Распознанный текст на изображении:\n" + ocr)
+    if not parts:
+        parts.append("Изображение без распознанного текста.")
+    parts.append("Опиши изображение и сделай полезные выводы.")
 
-
-def answer_about_image(image_bytes: bytes, question: Optional[str], lang: str, style: str) -> Dict[str, Any]:
-    """
-    Мультимодальный ответ:
-    - OCR (Vision) → в контекст
-    - BLIP caption или BLIP VQA
-    - Итоговое резюме/перевод/уточнение через YandexGPT (по желанию)
-    """
-    _ensure_blip()
-
-    # 1) OCR
-    ocr_text = _yandex_ocr_jpeg(image_bytes)
-
-    # 2) BLIP caption / vqa
-    from PIL import Image
-    from io import BytesIO
-    img = Image.open(BytesIO(image_bytes)).convert("RGB")
-
-    if question:
-        vqa_input = {
-            "image": img,
-            "question": question,
-        }
-        blip_out = _blip_vqa_pipe(vqa_input)[0]["answer"]
-        blip_text = f"Ответ по вопросу: {blip_out}"
-    else:
-        # caption
-        blip_out = _blip_caption_pipe(img)[0]["generated_text"]
-        blip_text = f"Что на фото: {blip_out}"
-
-    # 3) Склеим контекст и прогон через YandexGPT для финального формата
-    ctx_parts = []
-    if ocr_text:
-        ctx_parts.append(f"Текст, распознанный на изображении (OCR):\n{ocr_text}")
-    ctx_parts.append(blip_text)
-    ctx = "\n\n".join(ctx_parts)
-
-    final_prompt = f"{ctx}\n\nСформируй понятный ответ для пользователя. Если вопрос был, ответь на него. " \
-                   f"Если вопроса не было — кратко опиши изображение. Учитывай язык/стиль."
-
-    result = generate_text(final_prompt, lang=lang, style=style)
-    # добавим немного меты
-    result["meta"].update({"ocr": bool(ocr_text), "blip": True})
-    return result
+    return await generate_text(text="\n\n".join(parts), lang=lang, style=style)
