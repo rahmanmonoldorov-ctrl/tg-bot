@@ -3,6 +3,10 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 from app.db import DB
 from app.config import SETTINGS
+import  os
+AI_TIMEOUT = float(os.getenv("AI_TIMEOUT", "22"))          # сек
+AI_RETRIES = int(os.getenv("AI_RETRIES", "3"))             # попытки
+AI_RETRY_BASE_DELAY = float(os.getenv("AI_RETRY_BASE", "0.7"))  # сек
 
 def _db(context: ContextTypes.DEFAULT_TYPE) -> DB:
     return context.application.bot_data["db"]

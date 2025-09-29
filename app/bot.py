@@ -1,3 +1,4 @@
+# app/bot.py
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 from app.handlers.start import register_start_handlers
 from app.handlers.common import register_common_handlers

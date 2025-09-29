@@ -6,6 +6,7 @@ from telegram.ext import ContextTypes, MessageHandler, CommandHandler, filters
 from app.config import SETTINGS
 from app.db import DB
 from app.ai import generate_text
+from app.utils import reply_long_text, check_rate_limit
 
 def _db(context: ContextTypes.DEFAULT_TYPE) -> DB:
     return context.application.bot_data["db"]
