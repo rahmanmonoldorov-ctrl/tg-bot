@@ -1,79 +1,129 @@
 # app/db.py
 from __future__ import annotations
+
 import aiosqlite
-from typing import Optional, List, Dict, Any
-from pathlib import Path
-import os
+from typing import Any, Dict, List, Optional
+
 
 class DB:
     def __init__(self, path: str):
-        # гарантируем существование родительской папки
-        p = Path(path)
-        if p.parent and not p.parent.exists():
-            p.parent.mkdir(parents=True, exist_ok=True)
-        self.path = str(p)
-        self._conn: Optional[aiosqlite.Connection] = None
+        """
+        path — путь к sqlite файлу (например, './data/bot.db').
+        """
+        self.path = path
 
-    async def connect(self):
-        if not self._conn:
-            # check write permission (поднимет исключение сразу, если нельзя)
-            parent = Path(self.path).parent
-            if not os.access(parent, os.W_OK):
-                raise PermissionError(f"Нет прав на запись в папку: {parent}")
-            self._conn = await aiosqlite.connect(self.path)
-            self._conn.row_factory = aiosqlite.Row
+    # --------------------------- bootstrap ---------------------------
+    async def init_db(self) -> None:
+        """
+        Создаёт таблицу messages, если её нет.
+        Вызывается один раз при старте.
+        """
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    tg_id       INTEGER,
+                    username    TEXT,
+                    chat_id     INTEGER,
+                    msg_type    TEXT,                 -- 'text' | 'photo' | 'multimodal' и т.п.
+                    content     TEXT,                 -- исходный текст/подпись, распознанный OCR и т.д.
+                    ai_response TEXT                  -- ответ ИИ (если сохраняете)
+                );
+                """
+            )
+            await db.commit()
 
-    async def init_db(self):
-        await self.connect()
-        await self._conn.execute("""
-        CREATE TABLE IF NOT EXISTS messages(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            user_id INTEGER,
-            username TEXT,
-            chat_id INTEGER,
-            message_id INTEGER,
-            msg_type TEXT,
-            content TEXT,
-            ai_response TEXT,
-            file_id TEXT
-        );
-        """)
-        # мягкая миграция
-        cols = [r["name"] for r in await (await self._conn.execute("PRAGMA table_info(messages)")).fetchall()]
-        if "chat_id" not in cols:
-            await self._conn.execute("ALTER TABLE messages ADD COLUMN chat_id INTEGER;")
-        if "message_id" not in cols:
-            await self._conn.execute("ALTER TABLE messages ADD COLUMN message_id INTEGER;")
-        await self._conn.commit()
-
+    # --------------------------- writes ---------------------------
     async def save_message(
-        self, *,
+        self,
+        *,
         user_id: int,
         username: Optional[str],
         chat_id: int,
-        message_id: int,
         msg_type: str,
         content: str,
-        ai_response: str,
-        file_id: Optional[str] = None,
-    ):
-        await self.connect()
-        await self._conn.execute(
-            """INSERT INTO messages
-               (user_id, username, chat_id, message_id, msg_type, content, ai_response, file_id)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (user_id, username, chat_id, message_id, msg_type, content, ai_response, file_id),
-        )
-        await self._conn.commit()
+        ai_response: Optional[str] = None,
+    ) -> int:
+        """
+        Сохраняет сообщение пользователя (и при желании ответ ИИ).
+        Возвращает id вставленной записи.
+        """
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                """
+                INSERT INTO messages (tg_id, username, chat_id, msg_type, content, ai_response)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, username, chat_id, msg_type, content, ai_response),
+            )
+            await db.commit()
 
-    async def fetch_last_messages(self, limit: int = 5) -> List[Dict[str, Any]]:
-        await self.connect()
-        cur = await self._conn.execute(
-            """SELECT id, created_at, user_id, username, chat_id, message_id, msg_type, content
-               FROM messages
-               ORDER BY id DESC
-               LIMIT ?""",
-            (int(limit),),
-        )
-        return [dict(r) for r in await cur.fetchall()]
+            cur = await db.execute("SELECT last_insert_rowid()")
+            (new_id,) = await cur.fetchone()
+            return int(new_id)
+
+    # --------------------------- reads ---------------------------
+    async def fetch_last_messages(
+        self,
+        limit: int = 5,
+        tg_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Для /last и /last[N].
+        Если передан tg_id — возвращает последние записи только этого пользователя.
+        """
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            if tg_id is not None:
+                cur = await db.execute(
+                    """
+                    SELECT id, created_at, tg_id, username, msg_type, content
+                    FROM messages
+                    WHERE tg_id=?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (tg_id, int(limit)),
+                )
+            else:
+                cur = await db.execute(
+                    """
+                    SELECT id, created_at, tg_id, username, msg_type, content
+                    FROM messages
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                )
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def stats(self, tg_id: int) -> Dict[str, Any]:
+        """
+        Для /stats — минимум общие и личные количества.
+        """
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+
+            cur_total = await db.execute("SELECT COUNT(*) FROM messages")
+            (total,) = await cur_total.fetchone()
+
+            cur_mine = await db.execute("SELECT COUNT(*) FROM messages WHERE tg_id=?", (tg_id,))
+            (mine,) = await cur_mine.fetchone()
+
+            return {"total": int(total), "mine": int(mine)}
+
+    # --------------------------- deletes ---------------------------
+  #  async def delete_message_owned(self, tg_id: int, message_id: int) -> bool:
+        """
+        Удаление записи по id, но только если она принадлежит пользователю.
+        Для /delid <id>.
+        """
+        async with aiosqlite.connect(self.path) as db:
+            cur = await db.execute(
+                "DELETE FROM messages WHERE id=? AND tg_id=?", (int(message_id), int(tg_id))
+            )
+            await db.commit()
+            return cur.rowcount > 0
