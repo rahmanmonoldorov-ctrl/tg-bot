@@ -1,29 +1,58 @@
 # app/utils.py
-from __future__ import annotations
+import time
+from typing import Iterator, Tuple
+import re
 
-TG_LIMIT = 4096
-
-def split_into_chunks(text: str, limit: int = TG_LIMIT) -> list[str]:
+def escape_markdown(text: str) -> str:
+    """
+    Экранируем все спецсимволы для MarkdownV2
+    """
     if not text:
-        return []
-    # стараемся резать по абзацам/строкам
-    parts, cur = [], []
-    total = 0
-    for line in text.splitlines(keepends=True):
-        if total + len(line) > limit:
-            parts.append("".join(cur))
-            cur, total = [line], len(line)
-        else:
-            cur.append(line)
-            total += len(line)
-    if cur:
-        parts.append("".join(cur))
-    # если не было переносов и текст огромный
-    out: list[str] = []
-    for p in parts:
-        if len(p) <= limit:
-            out.append(p)
-        else:
-            for i in range(0, len(p), limit):
-                out.append(p[i:i+limit])
-    return out
+        return ""
+    escape_chars = r'_*[]()~`>#+-=|{}.!'
+    return re.sub(f"([{re.escape(escape_chars)}])", r"\\\1", text)
+
+# --- Простые утилиты ---
+
+# Разбить длинный текст на куски < 4096 (берём 3900 на всякий)
+def split_into_chunks(text: str, limit: int = 3900) -> Iterator[str]:
+    text = text or ""
+    if len(text) <= limit:
+        yield text
+        return
+    start = 0
+    while start < len(text):
+        end = start + limit
+        # старайся резать по переводу строки / пробелу
+        cut = text.rfind("\n", start, end)
+        if cut == -1:
+            cut = text.rfind(" ", start, end)
+        if cut == -1 or cut <= start:
+            cut = end
+        yield text[start:cut]
+        start = cut
+
+# Отправить длинный текст несколькими сообщениями
+async def reply_long_text(message, text: str) -> None:
+    for chunk in split_into_chunks(text):
+        if chunk:
+            await message.reply_text(chunk)
+
+# --- Простейший per-user rate-limit ---
+
+# в памяти храним "последний запрос" на пользователя
+_last_hit: dict[int, float] = {}
+
+def check_rate_limit(user_id: int, window_seconds: int) -> Tuple[bool, int]:
+    """
+    Возвращает (ok, wait_left).
+    ok == True  -> можно обрабатывать запрос
+    ok == False -> нужно подождать wait_left секунд
+    """
+    now = time.monotonic()
+    last = _last_hit.get(user_id, 0.0)
+    remain = window_seconds - (now - last)
+    if remain > 0:
+        return False, int(remain + 0.999)  # округлим вверх
+    _last_hit[user_id] = now
+    return True, 0

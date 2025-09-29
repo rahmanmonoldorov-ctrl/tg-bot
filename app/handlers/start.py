@@ -1,30 +1,20 @@
-from __future__ import annotations
+# app/handlers/start.py
 from telegram import Update
-from telegram.ext import ContextTypes
+from telegram.ext import ContextTypes, CommandHandler
+
+def register_start_handlers(app):
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Привет! Я твой AI-бот 🤖\n"
-        "Отправь /help, чтобы увидеть команды."
-    )
+    await help_command(update, context)
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    txt = (
+        "Привет! Я твой AI-бот 🤖\n\n"
         "/start — приветствие\n"
         "/help — список команд\n"
-        "Просто пришли текст или фото — позже научу это обрабатывать."
+        "/last [N] — последние сохранённые сообщения (по умолчанию 5)\n"
+        "/stats — статистика\n"
     )
-async def help_command(update, context):
-    await update.message.reply_text(
-        "/start — приветствие\n"
-        "/help — список команд\n"
-        "/last [N] — последние сохранённые сообщения\n"
-        "Просто пришли текст или фото (с подписью или без) — отвечу с помощью ИИ."
-    )
-async def help_command(update, context):
-    await update.message.reply_text(
-        "/start — приветствие\n"
-        "/help — список команд\n"
-        "/last [N] — последние сохранённые сообщения\n"
-        "Текстовые запросы — работают (Groq). Фото временно недоступно по региону; включим после деплоя на VPS."
-    )
+    await update.message.reply_text(txt)

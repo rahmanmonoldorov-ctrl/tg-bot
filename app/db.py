@@ -1,68 +1,81 @@
 # app/db.py
 from __future__ import annotations
 import aiosqlite
-from typing import List, Tuple, Optional
-
+from typing import Optional, Dict, Any, List
+import os
 
 class DB:
+
     def __init__(self, path: str):
         self.path = path
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 
-    async def init_db(self) -> None:
+    async def init_db(self):
         async with aiosqlite.connect(self.path) as db:
-            await db.executescript(
-                """
-PRAGMA journal_mode=WAL;
-
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id INTEGER,
-  username TEXT,
-  msg_type TEXT CHECK (msg_type IN ('text','photo','multimodal')),
-  content TEXT,
-  ai_response TEXT,
-  file_id TEXT,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-"""
-            )
+            await db.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                tg_id INTEGER,
+                chat_id INTEGER,
+                username TEXT,
+                msg_type TEXT,
+                content TEXT,
+                ai_response TEXT
+            );
+            """)
             await db.commit()
 
     async def save_message(
         self,
         *,
         user_id: int,
-        username: str | None,
+        username: Optional[str],
+        chat_id: int,
         msg_type: str,
-        content: str | None,
-        ai_response: str | None = None,
-        file_id: str | None = None,
-    ) -> None:
+        content: str,
+        ai_response: Optional[str] = None,
+    ) -> int:
         async with aiosqlite.connect(self.path) as db:
-            await db.execute(
-                """
-INSERT INTO messages (user_id, username, msg_type, content, ai_response, file_id)
-VALUES (?, ?, ?, ?, ?, ?)
-""",
-                (user_id, username or "", msg_type, content, ai_response, file_id),
-            )
+            await db.execute("""
+                INSERT INTO messages (tg_id, chat_id, username, msg_type, content, ai_response)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (user_id, chat_id, username, msg_type, content, ai_response))
             await db.commit()
+            cur = await db.execute("SELECT last_insert_rowid()")
+            (mid,) = await cur.fetchone()
+            return int(mid)
 
-    async def last_messages(
-        self, user_id: int, limit: int = 10
-    ) -> List[Tuple[int, str, Optional[str], Optional[str], str]]:
-        """
-        Возвращает список: (id, msg_type, content, ai_response, created_at)
-        """
+    async def fetch_last_messages(self, limit: int = 5, tg_id: Optional[int] = None) -> List[Dict[str, Any]]:
         async with aiosqlite.connect(self.path) as db:
-            cur = await db.execute(
-                """
-SELECT id, msg_type, content, ai_response, created_at
-FROM messages
-WHERE user_id=?
-ORDER BY id DESC
-LIMIT ?
-""",
-                (user_id, limit),
-            )
-            return await cur.fetchall()
+            db.row_factory = aiosqlite.Row
+            if tg_id:
+                cur = await db.execute("""
+                    SELECT id, created_at, tg_id, username, msg_type, content
+                    FROM messages
+                    WHERE tg_id=?
+                    ORDER BY id DESC
+                    LIMIT ?
+                """, (tg_id, int(limit)))
+            else:
+                cur = await db.execute("""
+                    SELECT id, created_at, tg_id, username, msg_type, content
+                    FROM messages
+                    ORDER BY id DESC
+                    LIMIT ?
+                """, (int(limit),))
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def delete_message_owned(self, tg_id: int, message_id: int) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            cur = await db.execute("DELETE FROM messages WHERE id=? AND tg_id=?", (int(message_id), tg_id))
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def stats(self, tg_id: int) -> Dict[str, Any]:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            (total,) = await (await db.execute("SELECT COUNT(*) FROM messages")).fetchone()
+            (mine,)  = await (await db.execute("SELECT COUNT(*) FROM messages WHERE tg_id=?", (tg_id,))).fetchone()
+            return {"total": total, "mine": mine}

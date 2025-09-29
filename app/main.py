@@ -1,40 +1,59 @@
 # app/main.py
-from __future__ import annotations
-import logging
 import asyncio
+import signal
 
 from app.config import SETTINGS
-from app.bot import build_app
 from app.db import DB
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-logger = logging.getLogger("main")
+from app.bot import build_app
 
 
-def main() -> None:
-    if not SETTINGS.telegram_token:
-        raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
-
-    # init DB (async) в отдельном временном цикле
+async def main():
     db = DB(SETTINGS.db_path)
-    asyncio.run(db.init_db())
+    await db.init_db()
 
     app = build_app(SETTINGS.telegram_token, db)
 
-    # ✅ создаём и назначаем event loop для run_polling()
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    # Ручной жизненный цикл + updater.polling
+    await app.initialize()
+    await app.start()
 
-    logger.info("Starting bot polling…")
-    app.run_polling(allowed_updates=["message", "edited_message", "callback_query"])
+    # Запускаем polling (как у тебя в рабочем варианте)
+    await app.updater.start_polling()
 
+    print("🚀 Bot started. Press Ctrl+C to stop…")
+
+    # Ожидаем сигнал остановки
+    stop_event = asyncio.Event()
+
+    def _stop(*_):
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _stop)
+        except NotImplementedError:
+            # Windows: сигнал-хэндлеры могут быть недоступны — отловим KeyboardInterrupt ниже
+            pass
+
+    try:
+        # Ждём Ctrl+C / SIGTERM
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        # Корректно останавливаемся (важен порядок)
+        try:
+            await app.updater.stop()
+        except Exception:
+            pass
+        await app.stop()
+        await app.shutdown()
+        print("🛑 Bot stopped cleanly.")
 
 if __name__ == "__main__":
-    main()
-
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        # На случай если Ctrl+C прилетит до запуска цикла
+        pass
